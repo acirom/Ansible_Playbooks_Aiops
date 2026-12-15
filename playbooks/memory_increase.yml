@@ -1,0 +1,37 @@
+---
+- name: Increase container memory limit (guarded)
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    allowed_namespaces: ["aiops-demo"]
+    min_memory_mi: 64
+    max_memory_mi: 2048
+    rollout_timeout: 180
+  tasks:
+    - name: Validate inputs
+      ansible.builtin.assert:
+        that:
+          - namespace is defined
+          - deployment is defined
+          - container is defined
+          - memory_limit_mi is defined
+          - namespace in allowed_namespaces
+          - (memory_limit_mi | string) is match('^[0-9]+$')
+          - (memory_limit_mi | int) >= min_memory_mi
+          - (memory_limit_mi | int) <= max_memory_mi
+        fail_msg: "Parametri non validi o fuori dai limiti consentiti"
+
+    - name: Read current deployment
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: Deployment
+        name: "{{ deployment }}"
+        namespace: "{{ namespace }}"
+      register: dep
+
+    - name: Ensure deployment and container exist
+      ansible.builtin.assert:
+        that:
+          - dep.resources | length == 1
+          - container in (dep.resources[0].spec.template.spec.containers | map(attribute='name') |

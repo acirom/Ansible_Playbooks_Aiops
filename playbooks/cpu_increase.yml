@@ -1,0 +1,34 @@
+---
+- name: Scale a Deployment (guarded)
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    allowed_namespaces: ["aiops-demo"]
+    min_replicas: 1
+    max_replicas: 5
+  tasks:
+    - name: Validate inputs
+      ansible.builtin.assert:
+        that:
+          - namespace is defined
+          - deployment is defined
+          - replicas is defined
+          - namespace in allowed_namespaces
+          - (replicas | int) >= min_replicas
+          - (replicas | int) <= max_replicas
+        fail_msg: "Parametri non validi o fuori dai limiti consentiti"
+
+    - name: Scale deployment
+      kubernetes.core.k8s_scale:
+        api_version: apps/v1
+        kind: Deployment
+        name: "{{ deployment }}"
+        namespace: "{{ namespace }}"
+        replicas: "{{ replicas | int }}"
+        wait: true
+        wait_timeout: 120
+
+    - name: Done
+      ansible.builtin.debug:
+        msg: "{{ deployment }} in {{ namespace }} scalato a {{ replicas }}"
