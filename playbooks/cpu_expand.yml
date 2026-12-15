@@ -1,0 +1,225 @@
+---
+- name: Expand a PersistentVolumeClaim (guarded, waits for completion)
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    allowed_namespaces: ["aiops-demo"]
+    min_size_gi: 1
+    max_size_gi: 500
+    resize_timeout: 300          # secondi di attesa massima per il completamento
+    resize_poll: 10              # secondi tra un controllo e l'altro
+    restart_pods_if_needed: false  # true = riavvia i pod se il driver richiede un remount
+    unit_to_mi: { Mi: 1, Gi: 1024, Ti: 1048576 }
+    new_size_mi: "{{ (new_size_gi | int) * 1024 }}"
+    # Valori letti dal PVC iniziale (valutati solo dopo la registrazione di 'pvc')
+    pvc_status_raw: "{{ pvc.resources[0].status.capacity.storage | default('') | string }}"
+    pvc_status_mi: >-
+      {{ (pvc_status_raw | regex_replace('[A-Za-z]+$', '') | int)
+         * unit_to_mi[pvc_status_raw | regex_replace('^[0-9]+', '')]
+         if pvc_status_raw is match('^[0-9]+(Mi|Gi|Ti)$') else -1 }}
+    pvc_request_raw: "{{ pvc.resources[0].spec.resources.requests.storage | default('') | string }}"
+    pvc_request_mi: >-
+      {{ (pvc_request_raw | regex_replace('[A-Za-z]+$', '') | int)
+         * unit_to_mi[pvc_request_raw | regex_replace('^[0-9]+', '')]
+         if pvc_request_raw is match('^[0-9]+(Mi|Gi|Ti)$') else -1 }}
+    # Valori letti dopo la patch (registrazione 'pvc_after')
+    pvc_after_raw: "{{ pvc_after.resources[0].status.capacity.storage | default('') | string }}"
+    pvc_after_mi: >-
+      {{ (pvc_after_raw | regex_replace('[A-Za-z]+$', '') | int)
+         * unit_to_mi[pvc_after_raw | regex_replace('^[0-9]+', '')]
+         if pvc_after_raw is match('^[0-9]+(Mi|Gi|Ti)$') else -1 }}
+  tasks:
+    - name: Validate required parameters are defined
+      ansible.builtin.assert:
+        that:
+          - k8s_namespace is defined
+          - pvc_name is defined
+          - new_size_gi is defined
+        fail_msg: "Parametro obbligatorio mancante (servono: k8s_namespace, pvc_name, new_size_gi)"
+
+    - name: Validate namespace
+      ansible.builtin.assert:
+        that:
+          - k8s_namespace in allowed_namespaces
+        fail_msg: "Namespace '{{ k8s_namespace }}' non consentito (ammessi: {{ allowed_namespaces | join(', ') }})"
+
+    - name: Validate PVC name format
+      ansible.builtin.assert:
+        that:
+          - (pvc_name | string) is match('^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$')
+        fail_msg: "pvc_name '{{ pvc_name }}' non è un nome Kubernetes valido"
+
+    - name: Validate size is numeric
+      ansible.builtin.assert:
+        that:
+          - (new_size_gi | string) is match('^[0-9]+$')
+        fail_msg: "new_size_gi '{{ new_size_gi }}' non è un intero (valore in Gi)"
+
+    - name: Validate size is within allowed range
+      ansible.builtin.assert:
+        that:
+          - (new_size_gi | int) >= min_size_gi
+          - (new_size_gi | int) <= max_size_gi
+        fail_msg: "new_size_gi {{ new_size_gi }} fuori range ({{ min_size_gi }}-{{ max_size_gi }} Gi)"
+
+    - name: Read current PVC
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: PersistentVolumeClaim
+        name: "{{ pvc_name }}"
+        namespace: "{{ k8s_namespace }}"
+      register: pvc
+
+    - name: Ensure PVC exists
+      ansible.builtin.assert:
+        that:
+          - pvc.resources | length == 1
+        fail_msg: "PVC '{{ pvc_name }}' non trovato nel namespace '{{ k8s_namespace }}'"
+
+    - name: Ensure PVC is Bound
+      ansible.builtin.assert:
+        that:
+          - pvc.resources[0].status.phase == 'Bound'
+        fail_msg: "PVC '{{ pvc_name }}' non è Bound (stato: {{ pvc.resources[0].status.phase | default('sconosciuto') }})"
+
+    - name: Ensure PVC has a StorageClass
+      ansible.builtin.assert:
+        that:
+          - (pvc.resources[0].spec.storageClassName | default('')) != ''
+        fail_msg: "Il PVC non ha una StorageClass esplicita: impossibile verificare l'espansione"
+
+    - name: Read StorageClass
+      kubernetes.core.k8s_info:
+        api_version: storage.k8s.io/v1
+        kind: StorageClass
+        name: "{{ pvc.resources[0].spec.storageClassName }}"
+      register: sc
+
+    - name: Ensure StorageClass allows volume expansion
+      ansible.builtin.assert:
+        that:
+          - sc.resources | length == 1
+          - sc.resources[0].allowVolumeExpansion | default(false) | bool
+        fail_msg: >-
+          La StorageClass '{{ pvc.resources[0].spec.storageClassName }}' non esiste
+          o non ha allowVolumeExpansion: true
+
+    - name: Ensure current size format is supported
+      ansible.builtin.assert:
+        that:
+          - (pvc_status_mi | int) != -1
+          - (pvc_request_mi | int) != -1
+        fail_msg: >-
+          Formato dimensione non supportato (capacity '{{ pvc_status_raw }}',
+          request '{{ pvc_request_raw }}'). Supportati: Mi, Gi, Ti.
+
+    - name: Ensure the change is an increase
+      ansible.builtin.assert:
+        that:
+          - (new_size_mi | int) > ([pvc_status_mi | int, pvc_request_mi | int] | max)
+        fail_msg: >-
+          Il nuovo valore ({{ new_size_gi }}Gi) non è maggiore dell'attuale
+          (capacity {{ pvc_status_raw }}, request {{ pvc_request_raw }}).
+          Un PVC non può essere ridotto e un'espansione già richiesta non va ripetuta.
+
+    - name: Patch PVC storage request
+      kubernetes.core.k8s:
+        state: patched
+        api_version: v1
+        kind: PersistentVolumeClaim
+        name: "{{ pvc_name }}"
+        namespace: "{{ k8s_namespace }}"
+        merge_type: merge
+        definition:
+          spec:
+            resources:
+              requests:
+                storage: "{{ new_size_gi | int }}Gi"
+
+    - name: Wait for the resize to complete
+      when: not ansible_check_mode
+      block:
+        - name: Wait until PVC capacity reflects the new size
+          kubernetes.core.k8s_info:
+            api_version: v1
+            kind: PersistentVolumeClaim
+            name: "{{ pvc_name }}"
+            namespace: "{{ k8s_namespace }}"
+          register: pvc_after
+          until:
+            - pvc_after.resources | length == 1
+            - (pvc_after_mi | int) >= (new_size_mi | int)
+          retries: "{{ resize_timeout // resize_poll }}"
+          delay: "{{ resize_poll }}"
+      rescue:
+        - name: Re-read PVC after timeout
+          kubernetes.core.k8s_info:
+            api_version: v1
+            kind: PersistentVolumeClaim
+            name: "{{ pvc_name }}"
+            namespace: "{{ k8s_namespace }}"
+          register: pvc_after
+
+        - name: Detect pending filesystem resize
+          ansible.builtin.set_fact:
+            fs_resize_pending: >-
+              {{ (pvc_after.resources[0].status.conditions | default([])
+                  | selectattr('type', 'equalto', 'FileSystemResizePending')
+                  | selectattr('status', 'equalto', 'True') | list | length) > 0 }}
+
+        - name: Fail if the resize is stuck and a restart is not allowed or not the cause
+          ansible.builtin.fail:
+            msg: >-
+              Espansione non completata entro {{ resize_timeout }}s.
+              Capacity attuale: '{{ pvc_after_raw }}', richiesta: {{ new_size_gi }}Gi.
+              Condizioni PVC: {{ pvc_after.resources[0].status.conditions | default([]) | map(attribute='type') | list }}.
+              FileSystemResizePending: {{ fs_resize_pending }}
+              (riavvio pod consentito: {{ restart_pods_if_needed | bool }}).
+          when: not (fs_resize_pending | bool and restart_pods_if_needed | bool)
+
+        - name: List pods in namespace
+          kubernetes.core.k8s_info:
+            api_version: v1
+            kind: Pod
+            namespace: "{{ k8s_namespace }}"
+          register: pods_in_ns
+
+        - name: Restart pods that mount the PVC (only pods managed by a controller)
+          kubernetes.core.k8s:
+            state: absent
+            api_version: v1
+            kind: Pod
+            name: "{{ item.metadata.name }}"
+            namespace: "{{ k8s_namespace }}"
+            wait: true
+            wait_timeout: 120
+          loop: "{{ pods_in_ns.resources }}"
+          loop_control:
+            label: "{{ item.metadata.name }}"
+          when:
+            - item.status.phase == 'Running'
+            - item.metadata.ownerReferences | default([]) | length > 0
+            - pvc_name in (item.spec.volumes | default([])
+              | selectattr('persistentVolumeClaim', 'defined')
+              | map(attribute='persistentVolumeClaim.claimName') | list)
+
+        - name: Wait again for the resize after the restart
+          kubernetes.core.k8s_info:
+            api_version: v1
+            kind: PersistentVolumeClaim
+            name: "{{ pvc_name }}"
+            namespace: "{{ k8s_namespace }}"
+          register: pvc_after
+          until:
+            - pvc_after.resources | length == 1
+            - (pvc_after_mi | int) >= (new_size_mi | int)
+          retries: "{{ resize_timeout // resize_poll }}"
+          delay: "{{ resize_poll }}"
+
+    - name: Done
+      ansible.builtin.debug:
+        msg: >-
+          {{ pvc_name }} in {{ k8s_namespace }}:
+          {{ pvc_status_raw }} -> {{ new_size_gi }}Gi
+          {{ '(check mode: nessuna modifica applicata)' if ansible_check_mode else '(espansione completata)' }}
