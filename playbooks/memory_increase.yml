@@ -9,18 +9,33 @@
     max_memory_mi: 2048
     rollout_timeout: 180
   tasks:
-    - name: Validate inputs
+    - name: Validate required parameters are defined
       ansible.builtin.assert:
         that:
           - namespace is defined
           - deployment is defined
           - container is defined
           - memory_limit_mi is defined
+        fail_msg: "Parametro obbligatorio mancante (servono: namespace, deployment, container, memory_limit_mi)"
+
+    - name: Validate namespace
+      ansible.builtin.assert:
+        that:
           - namespace in allowed_namespaces
+        fail_msg: "Namespace '{{ namespace }}' non consentito (ammessi: {{ allowed_namespaces | join(', ') }})"
+
+    - name: Validate memory value is numeric
+      ansible.builtin.assert:
+        that:
           - (memory_limit_mi | string) is match('^[0-9]+$')
+        fail_msg: "memory_limit_mi '{{ memory_limit_mi }}' non è un intero (valore in Mi)"
+
+    - name: Validate memory value is within allowed range
+      ansible.builtin.assert:
+        that:
           - (memory_limit_mi | int) >= min_memory_mi
           - (memory_limit_mi | int) <= max_memory_mi
-        fail_msg: "Parametri non validi o fuori dai limiti consentiti"
+        fail_msg: "memory_limit_mi {{ memory_limit_mi }} fuori range ({{ min_memory_mi }}-{{ max_memory_mi }} Mi)"
 
     - name: Read current deployment
       kubernetes.core.k8s_info:
@@ -30,8 +45,74 @@
         namespace: "{{ namespace }}"
       register: dep
 
-    - name: Ensure deployment and container exist
+    - name: Ensure deployment exists
       ansible.builtin.assert:
         that:
           - dep.resources | length == 1
-          - container in (dep.resources[0].spec.template.spec.containers | map(attribute='name') |
+        fail_msg: "Deployment '{{ deployment }}' non trovato nel namespace '{{ namespace }}'"
+
+    - name: List container names
+      ansible.builtin.set_fact:
+        container_names: "{{ dep.resources[0].spec.template.spec.containers | map(attribute='name') | list }}"
+
+    - name: Ensure container exists
+      ansible.builtin.assert:
+        that:
+          - container in container_names
+        fail_msg: "Container '{{ container }}' non trovato (disponibili: {{ container_names | join(', ') }})"
+
+    - name: Extract current container spec
+      ansible.builtin.set_fact:
+        target_container: "{{ dep.resources[0].spec.template.spec.containers | selectattr('name', 'equalto', container) | first }}"
+
+    - name: Read current memory limit (raw)
+      ansible.builtin.set_fact:
+        current_limit_raw: "{{ ((target_container.resources | default({})).limits | default({})).memory | default('') | string }}"
+
+    - name: Convert current limit (0 = no limit set, -1 = unsupported format)
+      ansible.builtin.set_fact:
+        current_limit_mi: >-
+          {{ 0 if current_limit_raw == ''
+             else (current_limit_raw[:-2] | int) if current_limit_raw is match('^[0-9]+Mi$')
+             else (current_limit_raw[:-2] | int) * 1024 if current_limit_raw is match('^[0-9]+Gi$')
+             else -1 }}
+
+    - name: Validate current limit format is supported
+      ansible.builtin.assert:
+        that:
+          - (current_limit_mi | int) != -1
+        fail_msg: "Limite attuale '{{ current_limit_raw }}': formato non supportato (supportati: Mi, Gi)"
+
+    - name: Validate the change is an increase
+      ansible.builtin.assert:
+        that:
+          - (memory_limit_mi | int) > (current_limit_mi | int)
+        fail_msg: >-
+          Il nuovo valore ({{ memory_limit_mi }}Mi) non è maggiore dell'attuale
+          ({{ current_limit_raw | default('nessun limite', true) }}).
+
+    - name: Patch memory limit
+      kubernetes.core.k8s:
+        state: patched
+        api_version: apps/v1
+        kind: Deployment
+        name: "{{ deployment }}"
+        namespace: "{{ namespace }}"
+        merge_type: strategic-merge
+        definition:
+          spec:
+            template:
+              spec:
+                containers:
+                  - name: "{{ container }}"
+                    resources:
+                      limits:
+                        memory: "{{ memory_limit_mi | int }}Mi"
+        wait: true
+        wait_timeout: "{{ rollout_timeout }}"
+
+    - name: Done
+      ansible.builtin.debug:
+        msg: >-
+          {{ deployment }}/{{ container }} in {{ namespace }}:
+          memory limit {{ current_limit_raw | default('nessuno', true) }} -> {{ memory_limit_mi }}Mi
