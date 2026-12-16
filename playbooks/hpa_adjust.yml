@@ -75,9 +75,7 @@
         name: "{{ hpa_name }}"
         namespace: "{{ k8s_namespace }}"
         merge_type: merge
-        definition:
-          spec:
-            maxReplicas: "{{ new_max_replicas | int }}"
+        definition: "{{ {'spec': {'maxReplicas': (new_max_replicas | int)}} }}"
 
     - name: Re-read HPA
       kubernetes.core.k8s_info:
