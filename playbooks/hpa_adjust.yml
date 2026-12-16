@@ -1,0 +1,100 @@
+---
+- name: Raise the maximum replicas of an HPA (guarded)
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    allowed_namespaces: ["aiops-demo"]
+    hard_max_replicas: 10
+  tasks:
+    - name: Validate required parameters are defined
+      ansible.builtin.assert:
+        that:
+          - k8s_namespace is defined
+          - hpa_name is defined
+          - new_max_replicas is defined
+        fail_msg: "Parametro obbligatorio mancante (servono: k8s_namespace, hpa_name, new_max_replicas)"
+
+    - name: Validate namespace
+      ansible.builtin.assert:
+        that:
+          - k8s_namespace in allowed_namespaces
+        fail_msg: "Namespace '{{ k8s_namespace }}' non consentito (ammessi: {{ allowed_namespaces | join(', ') }})"
+
+    - name: Validate new maximum is numeric
+      ansible.builtin.assert:
+        that:
+          - (new_max_replicas | string) is match('^[0-9]+$')
+        fail_msg: "new_max_replicas '{{ new_max_replicas }}' non è un intero"
+
+    - name: Validate new maximum is within the hard cap
+      ansible.builtin.assert:
+        that:
+          - (new_max_replicas | int) >= 1
+          - (new_max_replicas | int) <= hard_max_replicas
+        fail_msg: "new_max_replicas {{ new_max_replicas }} fuori range (1-{{ hard_max_replicas }})"
+
+    - name: Read HPA
+      kubernetes.core.k8s_info:
+        api_version: autoscaling/v2
+        kind: HorizontalPodAutoscaler
+        name: "{{ hpa_name }}"
+        namespace: "{{ k8s_namespace }}"
+      register: hpa
+
+    - name: Ensure HPA exists
+      ansible.builtin.assert:
+        that:
+          - hpa.resources | length == 1
+        fail_msg: "HPA '{{ hpa_name }}' non trovato nel namespace '{{ k8s_namespace }}'"
+
+    - name: Read current HPA state
+      ansible.builtin.set_fact:
+        current_max: "{{ hpa.resources[0].spec.maxReplicas | int }}"
+        current_replicas: "{{ (hpa.resources[0].status.currentReplicas | default(0)) | int }}"
+
+    - name: Ensure the change is an increase
+      ansible.builtin.assert:
+        that:
+          - (new_max_replicas | int) > (current_max | int)
+        fail_msg: "Il nuovo massimo ({{ new_max_replicas }}) non è maggiore dell'attuale ({{ current_max }})"
+
+    - name: Ensure the HPA is actually at its maximum
+      ansible.builtin.assert:
+        that:
+          - (current_replicas | int) >= (current_max | int)
+        fail_msg: >-
+          L'HPA '{{ hpa_name }}' non è al massimo (repliche correnti {{ current_replicas }},
+          massimo {{ current_max }}): alzare il tetto non risolve nulla.
+
+    - name: Patch HPA maxReplicas
+      kubernetes.core.k8s:
+        state: patched
+        api_version: autoscaling/v2
+        kind: HorizontalPodAutoscaler
+        name: "{{ hpa_name }}"
+        namespace: "{{ k8s_namespace }}"
+        merge_type: merge
+        definition:
+          spec:
+            maxReplicas: "{{ new_max_replicas | int }}"
+
+    - name: Re-read HPA
+      kubernetes.core.k8s_info:
+        api_version: autoscaling/v2
+        kind: HorizontalPodAutoscaler
+        name: "{{ hpa_name }}"
+        namespace: "{{ k8s_namespace }}"
+      register: hpa_after
+      when: not ansible_check_mode
+
+    - name: Verify the new maximum is in place
+      ansible.builtin.assert:
+        that:
+          - (hpa_after.resources[0].spec.maxReplicas | int) == (new_max_replicas | int)
+        fail_msg: "maxReplicas non aggiornato (valore attuale: {{ hpa_after.resources[0].spec.maxReplicas }})"
+      when: not ansible_check_mode
+
+    - name: Done
+      ansible.builtin.debug:
+        msg: "HPA {{ hpa_name }} in {{ k8s_namespace }}: maxReplicas {{ current_max }} -> {{ new_max_replicas }}"

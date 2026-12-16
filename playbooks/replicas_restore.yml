@@ -1,0 +1,105 @@
+---
+- name: Restore the desired number of replicas of a Deployment (guarded)
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    allowed_namespaces: ["aiops-demo"]
+    min_replicas: 1
+    max_replicas: 5
+    scale_timeout: 180
+  tasks:
+    - name: Validate required parameters are defined
+      ansible.builtin.assert:
+        that:
+          - k8s_namespace is defined
+          - deployment is defined
+        fail_msg: "Parametro obbligatorio mancante (servono: k8s_namespace, deployment; opzionale: desired_replicas)"
+
+    - name: Validate namespace
+      ansible.builtin.assert:
+        that:
+          - k8s_namespace in allowed_namespaces
+        fail_msg: "Namespace '{{ k8s_namespace }}' non consentito (ammessi: {{ allowed_namespaces | join(', ') }})"
+
+    - name: Read current deployment
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: Deployment
+        name: "{{ deployment }}"
+        namespace: "{{ k8s_namespace }}"
+      register: dep
+
+    - name: Ensure deployment exists
+      ansible.builtin.assert:
+        that:
+          - dep.resources | length == 1
+        fail_msg: "Deployment '{{ deployment }}' non trovato nel namespace '{{ k8s_namespace }}'"
+
+    - name: Determine desired replicas (parameter, else annotation)
+      ansible.builtin.set_fact:
+        desired_raw: "{{ desired_replicas | default((dep.resources[0].metadata.annotations | default({})).get('aiops/desired-replicas', '')) | string }}"
+
+    - name: Validate desired replicas is known and numeric
+      ansible.builtin.assert:
+        that:
+          - desired_raw is match('^[0-9]+$')
+        fail_msg: >-
+          Numero di repliche desiderato non determinabile (valore: '{{ desired_raw }}').
+          Passare desired_replicas oppure annotare il deployment con aiops/desired-replicas.
+
+    - name: Validate desired replicas is within allowed range
+      ansible.builtin.assert:
+        that:
+          - (desired_raw | int) >= min_replicas
+          - (desired_raw | int) <= max_replicas
+        fail_msg: "Repliche desiderate {{ desired_raw }} fuori range ({{ min_replicas }}-{{ max_replicas }})"
+
+    - name: Read current replicas
+      ansible.builtin.set_fact:
+        current_replicas: "{{ (dep.resources[0].spec.replicas | default(1)) | int }}"
+
+    - name: Ensure there is something to restore
+      ansible.builtin.assert:
+        that:
+          - (current_replicas | int) != (desired_raw | int)
+        fail_msg: >-
+          Le repliche sono già al valore desiderato ({{ current_replicas }}): il problema non è
+          il numero di repliche. Valutare deployment_restart o pending_pod_diagnose.
+
+    - name: Look for HorizontalPodAutoscalers in the namespace
+      kubernetes.core.k8s_info:
+        api_version: autoscaling/v2
+        kind: HorizontalPodAutoscaler
+        namespace: "{{ k8s_namespace }}"
+      register: hpas
+
+    - name: Find HPAs targeting this deployment
+      ansible.builtin.set_fact:
+        hpa_targets: >-
+          {{ hpas.resources
+             | selectattr('spec.scaleTargetRef.kind', 'equalto', 'Deployment')
+             | selectattr('spec.scaleTargetRef.name', 'equalto', deployment)
+             | map(attribute='metadata.name') | list }}
+
+    - name: Ensure no HPA manages this deployment
+      ansible.builtin.assert:
+        that:
+          - hpa_targets | length == 0
+        fail_msg: >-
+          Il deployment '{{ deployment }}' è gestito dall'HPA {{ hpa_targets | join(', ') }}:
+          una scalatura manuale verrebbe annullata. Va modificato l'HPA.
+
+    - name: Scale deployment
+      kubernetes.core.k8s_scale:
+        api_version: apps/v1
+        kind: Deployment
+        name: "{{ deployment }}"
+        namespace: "{{ k8s_namespace }}"
+        replicas: "{{ desired_raw | int }}"
+        wait: true
+        wait_timeout: "{{ scale_timeout }}"
+
+    - name: Done
+      ansible.builtin.debug:
+        msg: "{{ deployment }} in {{ k8s_namespace }}: repliche {{ current_replicas }} -> {{ desired_raw }}"

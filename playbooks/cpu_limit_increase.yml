@@ -1,0 +1,120 @@
+---
+- name: Increase container CPU limit (guarded)
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    allowed_namespaces: ["aiops-demo"]
+    min_cpu_m: 100
+    max_cpu_m: 4000
+    rollout_timeout: 180
+  tasks:
+    - name: Validate required parameters are defined
+      ansible.builtin.assert:
+        that:
+          - k8s_namespace is defined
+          - deployment is defined
+          - container is defined
+          - cpu_limit_m is defined
+        fail_msg: "Parametro obbligatorio mancante (servono: k8s_namespace, deployment, container, cpu_limit_m)"
+
+    - name: Validate namespace
+      ansible.builtin.assert:
+        that:
+          - k8s_namespace in allowed_namespaces
+        fail_msg: "Namespace '{{ k8s_namespace }}' non consentito (ammessi: {{ allowed_namespaces | join(', ') }})"
+
+    - name: Validate CPU value is numeric
+      ansible.builtin.assert:
+        that:
+          - (cpu_limit_m | string) is match('^[0-9]+$')
+        fail_msg: "cpu_limit_m '{{ cpu_limit_m }}' non è un intero (valore in millicore)"
+
+    - name: Validate CPU value is within allowed range
+      ansible.builtin.assert:
+        that:
+          - (cpu_limit_m | int) >= min_cpu_m
+          - (cpu_limit_m | int) <= max_cpu_m
+        fail_msg: "cpu_limit_m {{ cpu_limit_m }} fuori range ({{ min_cpu_m }}-{{ max_cpu_m }} m)"
+
+    - name: Read current deployment
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: Deployment
+        name: "{{ deployment }}"
+        namespace: "{{ k8s_namespace }}"
+      register: dep
+
+    - name: Ensure deployment exists
+      ansible.builtin.assert:
+        that:
+          - dep.resources | length == 1
+        fail_msg: "Deployment '{{ deployment }}' non trovato nel namespace '{{ k8s_namespace }}'"
+
+    - name: List container names
+      ansible.builtin.set_fact:
+        container_names: "{{ dep.resources[0].spec.template.spec.containers | map(attribute='name') | list }}"
+
+    - name: Ensure container exists
+      ansible.builtin.assert:
+        that:
+          - container in container_names
+        fail_msg: "Container '{{ container }}' non trovato (disponibili: {{ container_names | join(', ') }})"
+
+    - name: Extract current container spec
+      ansible.builtin.set_fact:
+        target_container: "{{ dep.resources[0].spec.template.spec.containers | selectattr('name', 'equalto', container) | first }}"
+
+    - name: Read current CPU limit (raw)
+      ansible.builtin.set_fact:
+        current_cpu_raw: "{{ ((target_container.resources | default({})).limits | default({})).cpu | default('') | string }}"
+
+    - name: Convert current limit to millicores (-2 = no limit set, -1 = unsupported format)
+      ansible.builtin.set_fact:
+        current_cpu_m: >-
+          {{ -2 if current_cpu_raw == ''
+             else (current_cpu_raw[:-1] | int) if current_cpu_raw is match('^[0-9]+m$')
+             else ((current_cpu_raw | float) * 1000) | int if current_cpu_raw is match('^[0-9]+([.][0-9]+)?$')
+             else -1 }}
+
+    - name: Validate current limit is set
+      ansible.builtin.assert:
+        that:
+          - (current_cpu_m | int) != -2
+        fail_msg: "Il container '{{ container }}' non ha un CPU limit: il throttling non dipende dal limit, questo playbook non è applicabile"
+
+    - name: Validate current limit format is supported
+      ansible.builtin.assert:
+        that:
+          - (current_cpu_m | int) != -1
+        fail_msg: "Limite attuale '{{ current_cpu_raw }}': formato non supportato (supportati: millicore '500m', core '1' o '1.5')"
+
+    - name: Validate the change is an increase
+      ansible.builtin.assert:
+        that:
+          - (cpu_limit_m | int) > (current_cpu_m | int)
+        fail_msg: "Il nuovo valore ({{ cpu_limit_m }}m) non è maggiore dell'attuale ({{ current_cpu_m }}m)"
+
+    - name: Patch CPU limit
+      kubernetes.core.k8s:
+        state: patched
+        api_version: apps/v1
+        kind: Deployment
+        name: "{{ deployment }}"
+        namespace: "{{ k8s_namespace }}"
+        merge_type: strategic-merge
+        definition:
+          spec:
+            template:
+              spec:
+                containers:
+                  - name: "{{ container }}"
+                    resources:
+                      limits:
+                        cpu: "{{ cpu_limit_m | int }}m"
+        wait: true
+        wait_timeout: "{{ rollout_timeout }}"
+
+    - name: Done
+      ansible.builtin.debug:
+        msg: "{{ deployment }}/{{ container }} in {{ k8s_namespace }}: CPU limit {{ current_cpu_m }}m -> {{ cpu_limit_m }}m"

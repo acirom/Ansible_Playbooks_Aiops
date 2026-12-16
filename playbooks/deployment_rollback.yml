@@ -1,0 +1,130 @@
+---
+- name: Roll back a Deployment to a previous revision (guarded)
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    allowed_namespaces: ["aiops-demo"]
+    rollout_timeout: 300
+  tasks:
+    - name: Validate required parameters are defined
+      ansible.builtin.assert:
+        that:
+          - k8s_namespace is defined
+          - deployment is defined
+        fail_msg: "Parametro obbligatorio mancante (servono: k8s_namespace, deployment; opzionale: revision)"
+
+    - name: Validate namespace
+      ansible.builtin.assert:
+        that:
+          - k8s_namespace in allowed_namespaces
+        fail_msg: "Namespace '{{ k8s_namespace }}' non consentito (ammessi: {{ allowed_namespaces | join(', ') }})"
+
+    - name: Validate revision is numeric (if given)
+      ansible.builtin.assert:
+        that:
+          - (revision | string) is match('^[0-9]+$')
+        fail_msg: "revision '{{ revision }}' non è un intero"
+      when: revision is defined
+
+    - name: Read current deployment
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: Deployment
+        name: "{{ deployment }}"
+        namespace: "{{ k8s_namespace }}"
+      register: dep
+
+    - name: Ensure deployment exists
+      ansible.builtin.assert:
+        that:
+          - dep.resources | length == 1
+        fail_msg: "Deployment '{{ deployment }}' non trovato nel namespace '{{ k8s_namespace }}'"
+
+    - name: Read ReplicaSets of the namespace
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: ReplicaSet
+        namespace: "{{ k8s_namespace }}"
+      register: rs_list
+
+    - name: Build revision list for this deployment
+      ansible.builtin.set_fact:
+        revisions: >-
+          {%- set out = [] -%}
+          {%- for rs in rs_list.resources -%}
+          {%- for o in (rs.metadata.ownerReferences | default([])) -%}
+          {%- if o.kind == 'Deployment' and o.name == deployment -%}
+          {%- set _ = out.append({'revision': ((rs.metadata.annotations | default({})).get('deployment.kubernetes.io/revision', '0') | int), 'name': rs.metadata.name}) -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- endfor -%}
+          {{ out }}
+        current_revision: "{{ (dep.resources[0].metadata.annotations | default({})).get('deployment.kubernetes.io/revision', '0') | int }}"
+
+    - name: Compute rollback target
+      ansible.builtin.set_fact:
+        older_revisions: >-
+          {{ revisions | selectattr('revision', 'gt', 0)
+             | selectattr('revision', 'lt', current_revision | int)
+             | sort(attribute='revision') | list }}
+
+    - name: Choose target revision
+      ansible.builtin.set_fact:
+        target_revision: >-
+          {{ (revision | int) if revision is defined
+             else ((older_revisions | map(attribute='revision') | list | last) | default(0)) }}
+
+    - name: Ensure a valid target revision exists
+      ansible.builtin.assert:
+        that:
+          - (target_revision | int) > 0
+          - (target_revision | int) < (current_revision | int)
+        fail_msg: >-
+          Nessuna revisione precedente utilizzabile (corrente: {{ current_revision }},
+          richiesta: {{ target_revision }}, disponibili: {{ revisions | map(attribute='revision') | sort | list }}).
+          Il rollback torna solo a revisioni più vecchie.
+
+    - name: Find the target ReplicaSet
+      ansible.builtin.set_fact:
+        target_rs_name: "{{ revisions | selectattr('revision', 'equalto', target_revision | int) | map(attribute='name') | first | default('') }}"
+
+    - name: Ensure the target ReplicaSet was found
+      ansible.builtin.assert:
+        that:
+          - target_rs_name != ''
+        fail_msg: "ReplicaSet per la revisione {{ target_revision }} non trovato (la cronologia potrebbe essere stata ripulita)"
+
+    - name: Extract target pod template
+      ansible.builtin.set_fact:
+        target_rs: "{{ rs_list.resources | selectattr('metadata.name', 'equalto', target_rs_name) | first }}"
+
+    - name: Strip pod-template-hash label
+      ansible.builtin.set_fact:
+        clean_labels: >-
+          {{ target_rs.spec.template.metadata.labels
+             | dict2items | rejectattr('key', 'equalto', 'pod-template-hash')
+             | list | items2dict }}
+
+    - name: Build rollback template
+      ansible.builtin.set_fact:
+        rollback_template: >-
+          {{ target_rs.spec.template
+             | combine({'metadata': (target_rs.spec.template.metadata | combine({'labels': clean_labels}))}) }}
+
+    - name: Roll back to the target revision
+      kubernetes.core.k8s_json_patch:
+        api_version: apps/v1
+        kind: Deployment
+        name: "{{ deployment }}"
+        namespace: "{{ k8s_namespace }}"
+        patch:
+          - op: replace
+            path: /spec/template
+            value: "{{ rollback_template }}"
+        wait: true
+        wait_timeout: "{{ rollout_timeout }}"
+
+    - name: Done
+      ansible.builtin.debug:
+        msg: "{{ deployment }} in {{ k8s_namespace }}: rollback dalla revisione {{ current_revision }} alla {{ target_revision }} ({{ target_rs_name }})"

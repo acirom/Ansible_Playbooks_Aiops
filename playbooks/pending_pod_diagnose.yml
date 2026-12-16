@@ -1,0 +1,151 @@
+---
+- name: Diagnose a Pending Pod (read-only)
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    allowed_namespaces: ["aiops-demo"]
+    hints:
+      insufficient_cpu: "Nessun nodo ha CPU sufficiente per le requests del pod: ridurre le requests o aggiungere capacità (non risolvibile con i playbook attuali)"
+      insufficient_memory: "Nessun nodo ha memoria sufficiente per le requests del pod: ridurre le requests o aggiungere capacità"
+      untolerated_taint: "I nodi disponibili hanno taint che il pod non tollera: aggiungere tolerations o usare altri nodi"
+      node_affinity_or_selector: "Node selector o affinity non corrispondono a nessun nodo: correggere la configurazione del workload"
+      pvc_not_bound: "Un PVC montato non è Bound: verificare StorageClass e provisioner"
+      pvc_missing: "Un PVC referenziato dal pod non esiste"
+      scheduled_but_not_running: "Il pod è schedulato ma non parte (image pull o mount del volume): vedere waiting_reasons"
+      unknown: "Nessuna causa riconosciuta: analisi manuale degli eventi"
+  tasks:
+    - name: Validate required parameters are defined
+      ansible.builtin.assert:
+        that:
+          - k8s_namespace is defined
+          - pod_name is defined
+        fail_msg: "Parametro obbligatorio mancante (servono: k8s_namespace, pod_name)"
+
+    - name: Validate namespace
+      ansible.builtin.assert:
+        that:
+          - k8s_namespace in allowed_namespaces
+        fail_msg: "Namespace '{{ k8s_namespace }}' non consentito (ammessi: {{ allowed_namespaces | join(', ') }})"
+
+    - name: Validate pod name format
+      ansible.builtin.assert:
+        that:
+          - (pod_name | string) is match('^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$')
+        fail_msg: "pod_name '{{ pod_name }}' non è un nome Kubernetes valido"
+
+    - name: Read pod
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Pod
+        name: "{{ pod_name }}"
+        namespace: "{{ k8s_namespace }}"
+      register: pod
+
+    - name: Ensure pod exists
+      ansible.builtin.assert:
+        that:
+          - pod.resources | length == 1
+        fail_msg: >-
+          Pod '{{ pod_name }}' non trovato in '{{ k8s_namespace }}'. I pod di un Deployment
+          cambiano nome a ogni ricreazione: potrebbe essere già stato sostituito.
+
+    - name: Ensure pod is Pending
+      ansible.builtin.assert:
+        that:
+          - pod.resources[0].status.phase == 'Pending'
+        fail_msg: "Il pod '{{ pod_name }}' non è Pending (stato: {{ pod.resources[0].status.phase | default('sconosciuto') }})"
+
+    - name: Read events for the pod
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Event
+        namespace: "{{ k8s_namespace }}"
+        field_selectors:
+          - "involvedObject.name={{ pod_name }}"
+          - "involvedObject.kind=Pod"
+      register: events
+
+    - name: Collect scheduling messages and pod conditions
+      ansible.builtin.set_fact:
+        scheduling_messages: >-
+          {{ events.resources | selectattr('reason', 'equalto', 'FailedScheduling')
+             | map(attribute='message') | list | unique | list }}
+        pod_scheduled: >-
+          {{ (pod.resources[0].status.conditions | default([])
+              | selectattr('type', 'equalto', 'PodScheduled')
+              | selectattr('status', 'equalto', 'True') | list | length) > 0 }}
+        waiting_reasons: >-
+          {{ pod.resources[0].status.containerStatuses | default([])
+             | selectattr('state.waiting', 'defined')
+             | map(attribute='state.waiting.reason') | list }}
+        claim_names: >-
+          {{ pod.resources[0].spec.volumes | default([])
+             | selectattr('persistentVolumeClaim', 'defined')
+             | map(attribute='persistentVolumeClaim.claimName') | list }}
+
+    - name: Read mounted PVCs
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: PersistentVolumeClaim
+        name: "{{ item }}"
+        namespace: "{{ k8s_namespace }}"
+      loop: "{{ claim_names }}"
+      register: pvc_results
+
+    - name: Evaluate PVC state
+      ansible.builtin.set_fact:
+        pvc_found: "{{ pvc_results.results | map(attribute='resources') | flatten | map(attribute='metadata.name') | list }}"
+        pvc_not_bound: >-
+          {{ pvc_results.results | map(attribute='resources') | flatten
+             | rejectattr('status.phase', 'equalto', 'Bound')
+             | map(attribute='metadata.name') | list }}
+
+    - name: Read ResourceQuotas
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: ResourceQuota
+        namespace: "{{ k8s_namespace }}"
+      register: quotas
+
+    - name: Classify causes
+      ansible.builtin.set_fact:
+        sched_text: "{{ scheduling_messages | join(' ') | lower }}"
+        pvc_missing: "{{ claim_names | difference(pvc_found) }}"
+
+    - name: Build diagnosis
+      ansible.builtin.set_fact:
+        causes: >-
+          {{ (['insufficient_cpu'] if 'insufficient cpu' in sched_text else [])
+             + (['insufficient_memory'] if 'insufficient memory' in sched_text else [])
+             + (['untolerated_taint'] if 'untolerated taint' in sched_text else [])
+             + (['node_affinity_or_selector'] if ('node affinity' in sched_text or 'node selector' in sched_text) else [])
+             + (['pvc_not_bound'] if (pvc_not_bound | length > 0 or 'unbound' in sched_text) else [])
+             + (['pvc_missing'] if pvc_missing | length > 0 else [])
+             + (['scheduled_but_not_running'] if pod_scheduled | bool else []) }}
+
+    - name: Apply fallback cause
+      ansible.builtin.set_fact:
+        final_causes: "{{ causes if causes | length > 0 else ['unknown'] }}"
+
+    - name: Publish diagnosis as job artifact
+      ansible.builtin.set_stats:
+        data:
+          diagnosis:
+            pod: "{{ pod_name }}"
+            namespace: "{{ k8s_namespace }}"
+            causes: "{{ final_causes }}"
+            scheduling_messages: "{{ scheduling_messages }}"
+            pvc_not_bound: "{{ pvc_not_bound }}"
+            pvc_missing: "{{ pvc_missing }}"
+            waiting_reasons: "{{ waiting_reasons }}"
+
+    - name: Report
+      ansible.builtin.debug:
+        msg:
+          pod: "{{ pod_name }}"
+          causes: "{{ final_causes }}"
+          suggested_actions: "{{ final_causes | map('extract', hints) | list }}"
+          scheduling_messages: "{{ scheduling_messages }}"
+          waiting_reasons: "{{ waiting_reasons }}"
+          resource_quotas: "{{ quotas.resources | map(attribute='status') | list }}"

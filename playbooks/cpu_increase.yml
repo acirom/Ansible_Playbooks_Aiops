@@ -1,5 +1,5 @@
 ---
-- name: Scale a Deployment (guarded)
+- name: Scale up a Deployment (guarded)
   hosts: localhost
   connection: local
   gather_facts: false
@@ -7,28 +7,38 @@
     allowed_namespaces: ["aiops-demo"]
     min_replicas: 1
     max_replicas: 5
+    scale_timeout: 180
   tasks:
-    - name: Validate inputs
+    - name: Validate required parameters are defined
       ansible.builtin.assert:
         that:
-          - namespace is defined
+          - k8s_namespace is defined
           - deployment is defined
           - replicas is defined
-          - namespace in allowed_namespaces
+        fail_msg: "Parametro obbligatorio mancante (servono: k8s_namespace, deployment, replicas)"
+
+    - name: Validate namespace
+      ansible.builtin.assert:
+        that:
+          - k8s_namespace in allowed_namespaces
+        fail_msg: "Namespace '{{ k8s_namespace }}' non consentito (ammessi: {{ allowed_namespaces | join(', ') }})"
+
+    - name: Validate replicas is numeric
+      ansible.builtin.assert:
+        that:
+          - (replicas | string) is match('^[0-9]+$')
+        fail_msg: "replicas '{{ replicas }}' non è un intero"
+
+    - name: Validate replicas is within allowed range
+      ansible.builtin.assert:
+        that:
           - (replicas | int) >= min_replicas
           - (replicas | int) <= max_replicas
-        fail_msg: "Parametri non validi o fuori dai limiti consentiti"
+        fail_msg: "replicas {{ replicas }} fuori range ({{ min_replicas }}-{{ max_replicas }})"
 
-    - name: Scale deployment
-      kubernetes.core.k8s_scale:
+    - name: Read current deployment
+      kubernetes.core.k8s_info:
         api_version: apps/v1
         kind: Deployment
         name: "{{ deployment }}"
-        namespace: "{{ namespace }}"
-        replicas: "{{ replicas | int }}"
-        wait: true
-        wait_timeout: 120
-
-    - name: Done
-      ansible.builtin.debug:
-        msg: "{{ deployment }} in {{ namespace }} scalato a {{ replicas }}"
+        namespace:

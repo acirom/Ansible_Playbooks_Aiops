@@ -1,0 +1,68 @@
+---
+- name: Restart a Deployment (guarded, waits for rollout)
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    allowed_namespaces: ["aiops-demo"]
+    rollout_timeout: 180
+  tasks:
+    - name: Validate required parameters are defined
+      ansible.builtin.assert:
+        that:
+          - k8s_namespace is defined
+          - deployment is defined
+        fail_msg: "Parametro obbligatorio mancante (servono: k8s_namespace, deployment)"
+
+    - name: Validate namespace
+      ansible.builtin.assert:
+        that:
+          - k8s_namespace in allowed_namespaces
+        fail_msg: "Namespace '{{ k8s_namespace }}' non consentito (ammessi: {{ allowed_namespaces | join(', ') }})"
+
+    - name: Validate deployment name format
+      ansible.builtin.assert:
+        that:
+          - (deployment | string) is match('^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$')
+        fail_msg: "deployment '{{ deployment }}' non è un nome Kubernetes valido"
+
+    - name: Read current deployment
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: Deployment
+        name: "{{ deployment }}"
+        namespace: "{{ k8s_namespace }}"
+      register: dep
+
+    - name: Ensure deployment exists
+      ansible.builtin.assert:
+        that:
+          - dep.resources | length == 1
+        fail_msg: "Deployment '{{ deployment }}' non trovato nel namespace '{{ k8s_namespace }}'"
+
+    - name: Ensure deployment has running replicas
+      ansible.builtin.assert:
+        that:
+          - ((dep.resources[0].spec.replicas | default(1)) | int) > 0
+        fail_msg: "Il deployment '{{ deployment }}' è a 0 repliche: il riavvio non avrebbe effetto"
+
+    - name: Restart deployment (rolling restart via pod template annotation)
+      kubernetes.core.k8s:
+        state: patched
+        api_version: apps/v1
+        kind: Deployment
+        name: "{{ deployment }}"
+        namespace: "{{ k8s_namespace }}"
+        merge_type: strategic-merge
+        definition:
+          spec:
+            template:
+              metadata:
+                annotations:
+                  kubectl.kubernetes.io/restartedAt: "{{ now(utc=true).isoformat() }}"
+        wait: true
+        wait_timeout: "{{ rollout_timeout }}"
+
+    - name: Done
+      ansible.builtin.debug:
+        msg: "{{ deployment }} in {{ k8s_namespace }} riavviato (rollout completato)"

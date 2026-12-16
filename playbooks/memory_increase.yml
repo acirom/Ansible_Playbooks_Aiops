@@ -12,17 +12,17 @@
     - name: Validate required parameters are defined
       ansible.builtin.assert:
         that:
-          - namespace is defined
+          - k8s_namespace is defined
           - deployment is defined
           - container is defined
           - memory_limit_mi is defined
-        fail_msg: "Parametro obbligatorio mancante (servono: namespace, deployment, container, memory_limit_mi)"
+        fail_msg: "Parametro obbligatorio mancante (servono: k8s_namespace, deployment, container, memory_limit_mi)"
 
     - name: Validate namespace
       ansible.builtin.assert:
         that:
-          - namespace in allowed_namespaces
-        fail_msg: "Namespace '{{ namespace }}' non consentito (ammessi: {{ allowed_namespaces | join(', ') }})"
+          - k8s_namespace in allowed_namespaces
+        fail_msg: "Namespace '{{ k8s_namespace }}' non consentito (ammessi: {{ allowed_namespaces | join(', ') }})"
 
     - name: Validate memory value is numeric
       ansible.builtin.assert:
@@ -42,14 +42,14 @@
         api_version: apps/v1
         kind: Deployment
         name: "{{ deployment }}"
-        namespace: "{{ namespace }}"
+        namespace: "{{ k8s_namespace }}"
       register: dep
 
     - name: Ensure deployment exists
       ansible.builtin.assert:
         that:
           - dep.resources | length == 1
-        fail_msg: "Deployment '{{ deployment }}' non trovato nel namespace '{{ namespace }}'"
+        fail_msg: "Deployment '{{ deployment }}' non trovato nel namespace '{{ k8s_namespace }}'"
 
     - name: List container names
       ansible.builtin.set_fact:
@@ -77,19 +77,21 @@
              else (current_limit_raw[:-2] | int) * 1024 if current_limit_raw is match('^[0-9]+Gi$')
              else -1 }}
 
-    - name: Validate current limit format is supported
+    - name: Validate current limit is set and supported
       ansible.builtin.assert:
         that:
           - (current_limit_mi | int) != -1
-        fail_msg: "Limite attuale '{{ current_limit_raw }}': formato non supportato (supportati: Mi, Gi)"
+          - (current_limit_mi | int) != 0
+        fail_msg: >-
+          Limite attuale '{{ current_limit_raw | default('nessuno', true) }}': assente o in un formato
+          non supportato (supportati: Mi, Gi). Con nessun limit, impostarne uno restringerebbe le risorse.
 
     - name: Validate the change is an increase
       ansible.builtin.assert:
         that:
           - (memory_limit_mi | int) > (current_limit_mi | int)
         fail_msg: >-
-          Il nuovo valore ({{ memory_limit_mi }}Mi) non è maggiore dell'attuale
-          ({{ current_limit_raw | default('nessun limite', true) }}).
+          Il nuovo valore ({{ memory_limit_mi }}Mi) non è maggiore dell'attuale ({{ current_limit_raw }}).
 
     - name: Patch memory limit
       kubernetes.core.k8s:
@@ -97,7 +99,7 @@
         api_version: apps/v1
         kind: Deployment
         name: "{{ deployment }}"
-        namespace: "{{ namespace }}"
+        namespace: "{{ k8s_namespace }}"
         merge_type: strategic-merge
         definition:
           spec:
@@ -113,6 +115,4 @@
 
     - name: Done
       ansible.builtin.debug:
-        msg: >-
-          {{ deployment }}/{{ container }} in {{ namespace }}:
-          memory limit {{ current_limit_raw | default('nessuno', true) }} -> {{ memory_limit_mi }}Mi
+        msg: "{{ deployment }}/{{ container }} in {{ k8s_namespace }}: memory limit {{ current_limit_raw }} -> {{ memory_limit_mi }}Mi"
